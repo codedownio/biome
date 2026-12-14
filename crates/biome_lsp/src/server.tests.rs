@@ -8088,7 +8088,7 @@ async fn absolute_configuration_path_resolves_outside_workspace() -> Result<()> 
     let (stream, sink) = client.split();
     let mut server = Server::new(service);
 
-    let (sender, _) = channel(CHANNEL_BUFFER_SIZE);
+    let (sender, mut receiver) = channel(CHANNEL_BUFFER_SIZE);
     let settings = WorkspaceSettings {
         configuration_path: Some(external_config_path.to_string()),
         ..Default::default()
@@ -8102,7 +8102,18 @@ async fn absolute_configuration_path_resolves_outside_workspace() -> Result<()> 
     server.initialized().await?;
 
     // Open a document inside the workspace.
-    server.open_document("statement(   );\n").await?;
+    server
+        .open_document("if (a === -0) statement(   );\n")
+        .await?;
+
+    let notification = wait_for_notification(&mut receiver, |n| n.is_publish_diagnostics()).await;
+    let Some(ServerNotification::PublishDiagnostics(params)) = notification else {
+        panic!("expected diagnostics for the opened document");
+    };
+    assert!(
+        !params.diagnostics.is_empty(),
+        "Expected lint diagnostics from the external config"
+    );
 
     // The document has extra whitespace, so there should be formatting changes.
     let res: Option<Vec<TextEdit>> = server
@@ -8142,11 +8153,11 @@ async fn absolute_configuration_path_resolves_outside_workspace() -> Result<()> 
             range: Range {
                 start: Position {
                     line: 0,
-                    character: 10,
+                    character: 24,
                 },
                 end: Position {
                     line: 0,
-                    character: 13,
+                    character: 27,
                 },
             },
             new_text: String::new(),

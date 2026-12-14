@@ -1322,12 +1322,14 @@ impl Session {
 
         if let Some(config_path) = self.resolve_configuration_path(None) {
             info!("Detected configuration path in the workspace settings.");
-            let config_file_path = config_path.to_path_buf();
+            // Record the status against the project the configuration was loaded into, since
+            // a configuration file outside the workspace doesn't belong to any project.
+            let project_path = self.project_path_for_configuration(&config_path);
             let status = self
                 .load_biome_configuration_file(config_path, reload)
                 .await;
             debug!("Configuration status: {:?}", status);
-            self.record_configuration_status(config_file_path.as_deref(), status);
+            self.record_configuration_status(Some(&project_path), status);
         } else if let Some(folders) = self.get_workspace_folders() {
             info!("Detected workspace folder.");
             for folder in folders {
@@ -1534,6 +1536,50 @@ impl Session {
         status
     }
 
+    /// Returns the folder of the project that a configuration loaded from `base_path` applies to.
+    ///
+    /// If the configuration comes from the LSP or the workspace, the directory path is used as
+    /// the working directory. Otherwise, the base path of the session is used, then the current
+    /// working directory is used as the last resort.
+    fn project_path_for_configuration(&self, base_path: &ConfigurationPathHint) -> Utf8PathBuf {
+        let workspace = self.workspace();
+        let fs = workspace.fs();
+        match base_path {
+            ConfigurationPathHint::FromLsp(path) | ConfigurationPathHint::FromWorkspace(path) => {
+                path.to_path_buf()
+            }
+            ConfigurationPathHint::FromUser(path) => {
+                let workspace_root = self
+                    .get_workspace_folders()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|folder| {
+                        folder
+                            .uri
+                            .to_file_path()
+                            .and_then(|p| Utf8PathBuf::from_path_buf(p.to_path_buf()).ok())
+                    })
+                    .filter(|root| path.starts_with(root))
+                    .max_by_key(|root| root.as_str().len());
+
+                if let Some(root) = workspace_root {
+                    root
+                } else if fs.path_is_file(path) {
+                    path.parent()
+                        .map_or(fs.working_directory().unwrap_or_default(), |p| {
+                            p.to_path_buf()
+                        })
+                } else {
+                    path.to_path_buf()
+                }
+            }
+            _ => self
+                .base_path()
+                .or_else(|| fs.working_directory())
+                .unwrap_or_default(),
+        }
+    }
+
     #[tracing::instrument(level = "debug", skip(self))]
     pub(super) async fn load_biome_configuration_file_internal(
         self: &Arc<Self>,
@@ -1633,44 +1679,8 @@ impl Session {
             configuration.merge_with(*inline_configuration);
         }
 
-        // If the configuration from the LSP or the workspace, the directory path is used as
-        // the working directory. Otherwise, the base path of the session is used, then the current
-        // working directory is used as the last resort.
         debug!("Configuration path provided {:?}", &base_path);
-        let project_path = match &base_path {
-            ConfigurationPathHint::FromLsp(path) | ConfigurationPathHint::FromWorkspace(path) => {
-                path.to_path_buf()
-            }
-            ConfigurationPathHint::FromUser(path) => {
-                let workspace_root = self
-                    .get_workspace_folders()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter_map(|folder| {
-                        folder
-                            .uri
-                            .to_file_path()
-                            .and_then(|p| Utf8PathBuf::from_path_buf(p.to_path_buf()).ok())
-                    })
-                    .filter(|root| path.starts_with(root))
-                    .max_by_key(|root| root.as_str().len());
-
-                if let Some(root) = workspace_root {
-                    root
-                } else if fs.path_is_file(path) {
-                    path.parent()
-                        .map_or(fs.working_directory().unwrap_or_default(), |p| {
-                            p.to_path_buf()
-                        })
-                } else {
-                    path.to_path_buf()
-                }
-            }
-            _ => self
-                .base_path()
-                .or_else(|| fs.working_directory())
-                .unwrap_or_default(),
-        };
+        let project_path = self.project_path_for_configuration(&base_path);
 
         let project_key = match self.project_for_path(&project_path) {
             Some(project_key) => project_key,
